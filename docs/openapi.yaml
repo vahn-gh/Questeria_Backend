@@ -1,0 +1,227 @@
+# Questeria backend API contract.
+# Pydantic models: datamodel-codegen --input docs/openapi.yaml --input-file-type openapi --output-model-type pydantic_v2.BaseModel --output models.py
+
+openapi: 3.1.0
+info:
+  title: Questeria API
+  version: 0.1.0
+  description: |
+    JSON keys are snake_case.
+    No auth yet: every request acts as the one user.
+
+tags:
+  - name: Sync
+    description: Offline-first quests sync. Clients send their local updates, then fetch the quests changed since their sync token.
+
+paths:
+  /sync/quests:
+    get:
+      tags: [Sync]
+      operationId: getQuestsSince
+      summary: Get a batch of quests changed since a sync token
+      description: |
+        Returns one batch: each changed quest once, at its latest sync number, ordered by sync number.
+        Repeat with `next_sync_token` while `has_more` is true.
+      parameters:
+        - name: sync_token
+          in: query
+          required: false
+          description: Sync token from a previous batch. Omitted means everything.
+          schema:
+            $ref: '#/components/schemas/SyncToken'
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 100
+      responses:
+        '200':
+          description: One batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuestsBatch'
+        '400':
+          description: Not a valid sync token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: The sync token is too old (its deletions were cleaned up). Fetch again without `sync_token` to get every quest.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags: [Sync]
+      operationId: postLocalUpdates
+      summary: Send local updates
+      description: |
+        Applied in order. Upsert and delete are idempotent, so sending can be retried.
+        Each local update gets a new sync number; the server sets `updated_at` on upsert.
+        When the same quest changes on two devices, the local update sent last wins.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostLocalUpdatesRequest'
+      responses:
+        '204':
+          description: All local updates saved
+        '422':
+          description: A local update failed validation; nothing was saved
+
+components:
+  schemas:
+    SyncToken:
+      type: string
+      description: The server's sync number, base64-encoded ("MTg0Mg" = sync 1842). Opaque to the client.
+      examples:
+        - MTg0Mg
+
+    QuestSketchKind:
+      type: string
+      enum: [Preset, Drawn]
+
+    QuestSketchPreset:
+      type: string
+      enum: [Potion, Landscape]
+
+    QuestPresetSketch:
+      type: object
+      required: [kind, preset]
+      properties:
+        kind:
+          type: string
+          const: Preset
+        preset:
+          $ref: '#/components/schemas/QuestSketchPreset'
+
+    QuestDrawnSketch:
+      type: object
+      required: [kind, drawing]
+      properties:
+        kind:
+          type: string
+          const: Drawn
+        drawing:
+          type: string
+          contentEncoding: base64
+          description: PencilKit's PKDrawing.dataRepresentation(). Opaque to the server.
+
+    QuestSketch:
+      oneOf:
+        - $ref: '#/components/schemas/QuestPresetSketch'
+        - $ref: '#/components/schemas/QuestDrawnSketch'
+      discriminator:
+        propertyName: kind
+        mapping:
+          Preset: '#/components/schemas/QuestPresetSketch'
+          Drawn: '#/components/schemas/QuestDrawnSketch'
+
+    Quest:
+      type: object
+      required: [id, label, percentage, sketch, xp, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Created on the client
+        label:
+          type: string
+          minLength: 1
+          maxLength: 32
+        description:
+          type: string
+        percentage:
+          type: integer
+          minimum: 0
+          maximum: 100
+        sketch:
+          $ref: '#/components/schemas/QuestSketch'
+        xp:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+          description: Set on the client
+        updated_at:
+          type: string
+          format: date-time
+          description: Set by the server on every upsert. Ignored when sent by the client.
+
+    LocalUpdateType:
+      type: string
+      enum: [Upsert, Delete]
+
+    UpsertLocalUpdate:
+      type: object
+      required: [type, quest]
+      properties:
+        type:
+          type: string
+          const: Upsert
+        quest:
+          $ref: '#/components/schemas/Quest'
+
+    DeleteLocalUpdate:
+      type: object
+      required: [type, id]
+      description: An unknown id is ignored
+      properties:
+        type:
+          type: string
+          const: Delete
+        id:
+          type: string
+          format: uuid
+
+    LocalUpdate:
+      oneOf:
+        - $ref: '#/components/schemas/UpsertLocalUpdate'
+        - $ref: '#/components/schemas/DeleteLocalUpdate'
+      discriminator:
+        propertyName: type
+        mapping:
+          Upsert: '#/components/schemas/UpsertLocalUpdate'
+          Delete: '#/components/schemas/DeleteLocalUpdate'
+
+    PostLocalUpdatesRequest:
+      type: object
+      required: [updates]
+      properties:
+        updates:
+          type: array
+          items:
+            $ref: '#/components/schemas/LocalUpdate'
+
+    QuestsBatch:
+      type: object
+      required: [quests, deleted_ids, next_sync_token, has_more]
+      properties:
+        quests:
+          type: array
+          items:
+            $ref: '#/components/schemas/Quest'
+        deleted_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        next_sync_token:
+          $ref: '#/components/schemas/SyncToken'
+        has_more:
+          type: boolean
+
+    Error:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
