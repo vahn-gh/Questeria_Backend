@@ -2,6 +2,24 @@
 name = "questeria-backend"
 version = "0.1.0"
 requires-python = ">=3.13"
-dependencies = ["fastapi[standard,standart]>=0.143.3"]
+dependencies = ["fastapi[standard]==0.143.3"]
 [tool.fastapi]
 entrypoint = "main:app"
+
+[dependency-groups]
+dev = ["lefthook==2.2.2", "poethepoet==0.49.0", "ruff==0.17.2"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 88
+
+[tool.ruff.lint]
+# E/W: pycodestyle, F: pyflakes, I: import sorting, B: bugbear, UP: pyupgrade
+select = ["E", "W", "F", "I", "B", "UP"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.poe.tasks]
+setup = { cmd = "lefthook install", help = "Install git hooks (run once after cloning)" }
