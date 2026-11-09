@@ -6,3 +6,6 @@ __pycache__
 
 # Agents
 .claude
+
+# Secrets
+.env
