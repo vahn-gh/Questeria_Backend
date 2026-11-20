@@ -3,9 +3,11 @@ __pycache__
 
 # Local
 .docs/
+/.tmp/
 
 # Agents
 .claude
+AGENTS.md
 
 # Secrets
 .env
