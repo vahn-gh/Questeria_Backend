@@ -1,6 +1,9 @@
 from fastapi import FastAPI
 
+from quest_sync.router import router as quest_sync_router
+
 app = FastAPI(title="Questeria API")
+app.include_router(quest_sync_router)
 
 
 @app.get("/")

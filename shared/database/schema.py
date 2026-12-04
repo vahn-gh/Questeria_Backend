@@ -1,4 +1,3 @@
-import os
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -12,16 +11,11 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
-    create_engine,
     func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
-
-def make_engine():
-    return create_engine(os.environ["DATABASE_URL"])
 
 
 class Base(DeclarativeBase):

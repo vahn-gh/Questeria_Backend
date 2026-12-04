@@ -4,7 +4,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from shared.database.db import Base
+from shared.database.schema import Base
 from shared.errors import ErrorMessage
 
 # this is the Alembic Config object, which provides

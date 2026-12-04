@@ -11,8 +11,6 @@ from pydantic import (
     ValidationError,
 )
 
-# TODO: Refactor rename — when routes are ready —
-
 
 class QuestToSave(BaseModel):
     id: UUID
@@ -49,7 +47,7 @@ class PostLocalUpdatesRequest(BaseModel):
         strict=True, description="Local updates in order. Invalid items are skipped."
     )
 
-    def iter_valid_updates(self) -> Iterator[LocalUpdate]:
+    def iterate_valid_updates(self) -> Iterator[LocalUpdate]:
         for item in self.updates:
             try:
                 update = local_update_adapter.validate_python(item)
