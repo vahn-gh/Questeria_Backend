@@ -4,14 +4,15 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from db import Base
+from shared.database.db import Base
+from shared.errors import ErrorMessage
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 database_url = os.environ.get("DATABASE_URL")
 if not database_url:
-    raise SystemExit("Set DATABASE_URL or run Alembic with uv run --env-file .env.")
+    raise SystemExit(ErrorMessage.MISSING_DATABASE_URL.value)
 
 # Alembic's INI parser treats percent signs as interpolation markers.
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
