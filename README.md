@@ -20,10 +20,11 @@ FastAPI backend for Questeria.
    docker compose up -d
    ```
 
-4. Start the dev server:
+4. If you don't have a `.env` file, copy `.env.example` to `.env`. Run the migrations and start the dev server:
 
    ```sh
-   uv run fastapi dev
+   uv run --env-file .env alembic upgrade head
+   uv run --env-file .env fastapi dev
    ```
 
    API docs: http://127.0.0.1:8000/docs
