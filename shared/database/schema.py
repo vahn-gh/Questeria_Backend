@@ -29,7 +29,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
-    quests_deleted_through_sync_number: Mapped[int] = mapped_column(
+    min_valid_quest_sync_number: Mapped[int] = mapped_column(
         BigInteger, server_default=text("0")
     )
 
