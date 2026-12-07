@@ -29,6 +29,26 @@ FastAPI backend for Questeria.
 
    API docs: http://127.0.0.1:8000/docs
 
+## Tests
+
+Run the unit tests:
+
+```sh
+uv run python -m unittest quest_sync.tests.test_models quest_sync.tests.test_sync_tokens
+```
+
+Run the quest sync integration tests against a **disposable** PostgreSQL database. They clear the seeded user's quests between tests. Never point `TEST_DATABASE_URL` at your dev or production database.
+
+```sh
+docker compose up -d
+docker compose exec -T db createdb -U questeria questeria_sync_test
+export TEST_DATABASE_URL='postgresql+psycopg://questeria:questeria@127.0.0.1:5432/questeria_sync_test'
+DATABASE_URL="$TEST_DATABASE_URL" uv run alembic upgrade head
+uv run python -m unittest quest_sync.tests.test_api
+```
+
+Create the test database once. `uv run python -m unittest discover` runs both suites when `TEST_DATABASE_URL` is set and skips the integration tests otherwise. GitHub Actions runs both suites on pull requests and pushes to `main`.
+
 ## Code style
 
 Formatting and linting use [Ruff](https://docs.astral.sh/ruff/), configured in `pyproject.toml`.
