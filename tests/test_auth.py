@@ -1,22 +1,41 @@
 import os
+from base64 import urlsafe_b64encode
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from secrets import token_urlsafe
 from unittest import SkipTest, TestCase
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+import httpx
+import jwt
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, select, update
 from sqlalchemy.orm import Session
 
+from auth.constants.limits import MAX_SIGN_IN_ATTEMPTS
 from main import app
-from routes.constants.auth import MAX_SIGN_IN_ATTEMPTS
-from shared.database.schema import AuthSession, PasswordCredential, SignInWindow, User
+from shared.database.schema import (
+    AuthSession,
+    PasswordCredential,
+    PendingProviderSignIn,
+    ProviderHandoff,
+    ProviderIdentity,
+    SignInWindow,
+    User,
+)
 from shared.database.session import get_session
 
 
-class AuthTests(TestCase):
+class AuthApiTests(TestCase):
     @classmethod
     def setUpClass(cls):
         database_url = os.getenv("TEST_DATABASE_URL")
@@ -26,14 +45,7 @@ class AuthTests(TestCase):
         cls.addClassCleanup(cls.engine.dispose)
 
     def setUp(self):
-        self.username = f"slice01-{uuid4()}"
-        self.credentials = {"username": self.username, "password": "a test passphrase"}
-        self.display_name = "Élodie O’Connor"
-        self.registration = self.credentials | {
-            "display_name": f" {self.display_name} "
-        }
         self.client_host = str(uuid4())
-        self.addCleanup(self.delete_test_records)
 
         def get_test_session() -> Iterator[Session]:
             with Session(self.engine) as session:
@@ -45,6 +57,18 @@ class AuthTests(TestCase):
         self.client = self.enterContext(
             TestClient(app, client=(self.client_host, 50000))
         )
+
+
+class AuthTests(AuthApiTests):
+    def setUp(self):
+        super().setUp()
+        self.username = f"slice01-{uuid4()}"
+        self.credentials = {"username": self.username, "password": "a test passphrase"}
+        self.display_name = "Élodie O’Connor"
+        self.registration = self.credentials | {
+            "display_name": f" {self.display_name} "
+        }
+        self.addCleanup(self.delete_test_records)
 
     def delete_test_records(self):
         with self.engine.begin() as connection:
@@ -104,29 +128,6 @@ class AuthTests(TestCase):
     # The account profile requires a valid session.
     def testProfileRequiresASession(self):
         self.assertEqual(self.client.get("/me").status_code, 401)
-
-    # An account without password credentials has no sign-in username.
-    def testProfileReturnsNullWithoutPasswordCredentials(self):
-        token = self.register()
-
-        def delete_user(user_id):
-            with self.engine.begin() as connection:
-                connection.execute(delete(User).where(User.id == user_id))
-
-        with self.engine.begin() as connection:
-            user_id = connection.scalar(
-                delete(PasswordCredential)
-                .where(PasswordCredential.username == self.username)
-                .returning(PasswordCredential.user_id)
-            )
-        self.addCleanup(delete_user, user_id)
-
-        response = self.client.get("/me", headers={"Authorization": f"Bearer {token}"})
-
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(
-            response.json(), {"username": None, "display_name": self.display_name}
-        )
 
     # Registration works without a display name and the profile returns null.
     def testRegistrationAllowsNoDisplayName(self):
@@ -258,3 +259,291 @@ class AuthTests(TestCase):
         self.assertEqual(signed_out.content, b"")
         self.assertEqual(self.sign_out(first).status_code, 401)
         self.assertEqual(self.sign_out(second).status_code, 204)
+
+
+class ProviderAuthTests(AuthApiTests):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.provider_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048
+        )
+        cls.other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.apple_client_key = ec.generate_private_key(ec.SECP256R1())
+
+    def setUp(self):
+        super().setUp()
+        self.verifier = token_urlsafe(32)
+        self.subject = str(uuid4())
+        self.other_subject = str(uuid4())
+        self.states = []
+        self.handoffs = []
+        self.addCleanup(self.delete_provider_records)
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "AUTH_BASE_URL": "https://api.example.test",
+                    "AUTH_APP_REDIRECT_URL": "https://app.example.test/sign-in/complete",
+                    "GOOGLE_OAUTH_CLIENT_ID": "google-client",
+                    "GOOGLE_OAUTH_CLIENT_SECRET": "google-secret",
+                    "APPLE_OAUTH_CLIENT_ID": "apple-client",
+                    "APPLE_OAUTH_TEAM_ID": "TEAM",
+                    "APPLE_OAUTH_KEY_ID": "APPLEKEY",
+                    "APPLE_OAUTH_PRIVATE_KEY": self.apple_client_key.private_bytes(
+                        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
+                    ).decode(),
+                },
+            )
+        )
+        self.post_token = self.enterContext(patch("auth.utils.providers.httpx.post"))
+        key = jwt.algorithms.RSAAlgorithm.to_jwk(
+            self.provider_key.public_key(), as_dict=True
+        ) | {"kid": "provider-key", "alg": "RS256"}
+        self.enterContext(
+            patch.object(
+                jwt.PyJWKClient, "get_jwk_set", return_value=jwt.PyJWKSet([key])
+            )
+        )
+
+    def delete_provider_records(self):
+        with self.engine.begin() as connection:
+            connection.execute(
+                delete(PendingProviderSignIn).where(
+                    PendingProviderSignIn.state_hash.in_(self.states)
+                )
+            )
+            connection.execute(
+                delete(ProviderHandoff).where(
+                    ProviderHandoff.code_hash.in_(self.handoffs)
+                )
+            )
+            connection.execute(
+                delete(User).where(
+                    User.id.in_(
+                        select(ProviderIdentity.user_id).where(
+                            ProviderIdentity.subject.in_(
+                                [self.subject, self.other_subject]
+                            )
+                        )
+                    )
+                )
+            )
+
+    def start_provider(self, provider="google"):
+        challenge = urlsafe_b64encode(sha256(self.verifier.encode()).digest()).decode()
+        response = self.client.post(
+            f"/auth/{provider}/start", json={"code_challenge": challenge.rstrip("=")}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        url = urlsplit(response.json()["authorization_url"])
+        params = {name: values[0] for name, values in parse_qs(url.query).items()}
+        self.states.append(sha256(params["state"].encode()).hexdigest())
+        return url, params
+
+    def fake_provider_token(self, provider, nonce, *, wrong_signature=False, **claims):
+        now = datetime.now(UTC)
+        issuers = {
+            "google": "https://accounts.google.com",
+            "apple": "https://appleid.apple.com",
+        }
+        token = jwt.encode(
+            {
+                "iss": issuers[provider],
+                "sub": self.subject,
+                "aud": f"{provider}-client",
+                "iat": now,
+                "exp": now + timedelta(minutes=5),
+                "nonce": nonce,
+                "email": "same@example.test",
+                "email_verified": True,
+            }
+            | claims,
+            self.other_key if wrong_signature else self.provider_key,
+            algorithm="RS256",
+            headers={"kid": "provider-key"},
+        )
+        self.post_token.return_value = httpx.Response(
+            200,
+            json={"id_token": token},
+            request=httpx.Request("POST", "https://provider.example.test/token"),
+        )
+        return token
+
+    def callback(self, provider, state):
+        fields = {"state": state, "code": "provider-code"}
+        if provider == "apple":
+            return self.client.post(
+                "/auth/apple/callback", data=fields, follow_redirects=False
+            )
+        return self.client.get(
+            "/auth/google/callback", params=fields, follow_redirects=False
+        )
+
+    def read_handoff(self, callback_response):
+        self.assertEqual(callback_response.status_code, 303, callback_response.text)
+        redirect = urlsplit(callback_response.headers["Location"])
+        self.assertEqual(
+            (redirect.scheme, redirect.netloc, redirect.path),
+            ("https", "app.example.test", "/sign-in/complete"),
+        )
+        fields = parse_qs(redirect.query)
+        self.assertEqual(set(fields), {"code"})
+        code = fields["code"][0]
+        self.handoffs.append(sha256(code.encode()).hexdigest())
+        return code
+
+    def exchange(self, code, verifier=None):
+        if verifier is None:
+            verifier = self.verifier
+        return self.client.post(
+            "/auth/exchange", json={"code": code, "code_verifier": verifier}
+        )
+
+    def sign_in_with_provider(self, provider, **claims):
+        _, params = self.start_provider(provider)
+        self.fake_provider_token(provider, params["nonce"], **claims)
+        code = self.read_handoff(self.callback(provider, params["state"]))
+        response = self.exchange(code)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["token_type"], "bearer")
+        return response.json()["access_token"]
+
+    def session_user_id(self, token):
+        with Session(self.engine) as db:
+            session = db.get(AuthSession, sha256(token.encode()).hexdigest())
+            return session.user_id
+
+    # Google uses PKCE and a returning subject keeps the original account.
+    def testGoogleSignInReusesTheAccount(self):
+        url, params = self.start_provider()
+        self.assertEqual(url.hostname, "accounts.google.com")
+        self.assertEqual(params["code_challenge_method"], "S256")
+        self.assertEqual(params["response_type"], "code")
+        id_token = self.fake_provider_token("google", params["nonce"])
+        code = self.read_handoff(self.callback("google", params["state"]))
+
+        self.assertEqual(
+            self.post_token.call_args.args[0], "https://oauth2.googleapis.com/token"
+        )
+        form = self.post_token.call_args.kwargs["data"]
+        self.assertEqual(form["redirect_uri"], params["redirect_uri"])
+        challenge = (
+            urlsafe_b64encode(sha256(form["code_verifier"].encode()).digest())
+            .decode()
+            .rstrip("=")
+        )
+        self.assertEqual(challenge, params["code_challenge"])
+        self.assertNotEqual(form["code_verifier"], self.verifier)
+
+        first = self.exchange(code)
+        self.assertEqual(first.status_code, 200, first.text)
+        token = first.json()["access_token"]
+        second = self.sign_in_with_provider("google", iss="accounts.google.com")
+        self.assertNotEqual(token, second)
+        self.assertEqual(self.session_user_id(token), self.session_user_id(second))
+        profile = self.client.get("/me", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(profile.json(), {"username": None, "display_name": None})
+        self.assertEqual(
+            self.client.get(
+                "/me", headers={"Authorization": f"Bearer {id_token}"}
+            ).status_code,
+            401,
+        )
+
+    # Apple uses a form callback and an ES256 client secret without merging emails.
+    def testMatchingEmailsDoNotLinkAccounts(self):
+        google = self.sign_in_with_provider("google")
+        other = self.sign_in_with_provider("google", sub=self.other_subject)
+        url, params = self.start_provider("apple")
+        self.assertEqual(url.hostname, "appleid.apple.com")
+        self.assertEqual(params["response_mode"], "form_post")
+        self.assertNotIn("code_challenge", params)
+        self.fake_provider_token("apple", params["nonce"])
+        code = self.read_handoff(self.callback("apple", params["state"]))
+        self.assertEqual(
+            self.post_token.call_args.args[0], "https://appleid.apple.com/auth/token"
+        )
+        form = self.post_token.call_args.kwargs["data"]
+        self.assertNotIn("code_verifier", form)
+        secret = jwt.decode(
+            form["client_secret"],
+            self.apple_client_key.public_key(),
+            algorithms=["ES256"],
+            audience="https://appleid.apple.com",
+            issuer="TEAM",
+        )
+        self.assertEqual(secret["sub"], "apple-client")
+        self.assertEqual(
+            jwt.get_unverified_header(form["client_secret"])["kid"], "APPLEKEY"
+        )
+        apple = self.exchange(code)
+        self.assertEqual(apple.status_code, 200, apple.text)
+        apple_token = apple.json()["access_token"]
+        self.assertEqual(
+            len(
+                {self.session_user_id(token) for token in (google, other, apple_token)}
+            ),
+            3,
+        )
+        self.assertEqual(
+            self.session_user_id(apple_token),
+            self.session_user_id(self.sign_in_with_provider("apple")),
+        )
+
+    # Invalid signature, issuer, audience, expiry, or nonce never creates a handoff.
+    def testInvalidProviderTokensAreRejected(self):
+        for overrides in (
+            {"wrong_signature": True},
+            {"iss": "https://wrong.example.test"},
+            {"aud": "wrong-client"},
+            {"exp": datetime.now(UTC) - timedelta(seconds=1)},
+            {"nonce": "wrong-nonce"},
+        ):
+            with self.subTest(overrides=overrides):
+                _, params = self.start_provider()
+                claims = {"nonce": params["nonce"]} | overrides
+                self.fake_provider_token("google", **claims)
+                response = self.callback("google", params["state"])
+                self.assertEqual(response.status_code, 401, response.text)
+                self.assertNotIn("Location", response.headers)
+                self.assertEqual(
+                    self.callback("google", params["state"]).status_code, 400
+                )
+
+    # State is tied to one provider and expires before it can be used again.
+    def testStateIsProviderBoundAndExpires(self):
+        _, params = self.start_provider()
+        self.assertEqual(self.callback("apple", params["state"]).status_code, 400)
+        with self.engine.begin() as connection:
+            connection.execute(
+                update(PendingProviderSignIn)
+                .where(PendingProviderSignIn.state_hash == self.states[-1])
+                .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+        self.assertEqual(self.callback("google", params["state"]).status_code, 400)
+        self.post_token.assert_not_called()
+
+    # A handoff needs the initiating app's verifier and can only be used once.
+    def testHandoffRequiresTheVerifierAndCannotBeReused(self):
+        _, params = self.start_provider()
+        self.fake_provider_token("google", params["nonce"])
+        code = self.read_handoff(self.callback("google", params["state"]))
+
+        self.assertEqual(self.callback("google", params["state"]).status_code, 400)
+        self.assertEqual(self.exchange(code, token_urlsafe(32)).status_code, 401)
+        self.assertEqual(self.exchange(code).status_code, 200)
+        self.assertEqual(self.exchange(code).status_code, 401)
+
+    # An expired app handoff no longer issues a Questeria session.
+    def testExpiredHandoffIsRejected(self):
+        _, params = self.start_provider()
+        self.fake_provider_token("google", params["nonce"])
+        code = self.read_handoff(self.callback("google", params["state"]))
+        with self.engine.begin() as connection:
+            connection.execute(
+                update(ProviderHandoff)
+                .where(ProviderHandoff.code_hash == self.handoffs[-1])
+                .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+        self.assertEqual(self.exchange(code).status_code, 401)

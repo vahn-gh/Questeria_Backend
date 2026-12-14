@@ -6,7 +6,7 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
-from shared.auth.sessions import hash_token
+from auth.utils.sessions import hash_token
 from shared.database.schema import AuthSession
 from shared.database.session import get_session
 from shared.errors import ErrorMessage

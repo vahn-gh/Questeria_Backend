@@ -1,25 +1,36 @@
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from pwdlib import PasswordHash
 from sqlalchemy import case, delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from routes.constants.auth import (
+from auth.constants.limits import (
     MAX_PASSWORD_LENGTH,
     MAX_SIGN_IN_ATTEMPTS,
     MIN_PASSWORD_LENGTH,
     SIGN_IN_WINDOW,
 )
-from routes.models.auth import (
+from auth.models import (
     CredentialsPayload,
+    ProviderHandoffPayload,
+    ProviderSignInPayload,
+    ProviderSignInResponse,
     RegistrationPayload,
     SessionTokenResponse,
 )
-from shared.auth.dependencies import SignedInSession, invalid_credentials
-from shared.auth.sessions import issue_session
+from auth.utils.dependencies import SignedInSession, invalid_credentials
+from auth.utils.provider_errors import (
+    InvalidProviderState,
+    ProviderSignInRejected,
+    ProviderUnavailable,
+)
+from auth.utils.provider_settings import ProviderName
+from auth.utils.provider_sign_in import ProviderSignIn
+from auth.utils.sessions import issue_session
 from shared.database.schema import AuthSession, PasswordCredential, SignInWindow, User
 from shared.database.session import get_session
 
@@ -135,3 +146,78 @@ def sign_in(
 def sign_out(db: Database, session: SignedInSession) -> None:
     db.execute(delete(AuthSession).where(AuthSession.token_hash == session.token_hash))
     db.commit()
+
+
+@router.post("/{provider}/start")
+def start_provider_sign_in(
+    provider: ProviderName,
+    payload: ProviderSignInPayload,
+    db: Database,
+    response: Response,
+) -> ProviderSignInResponse:
+    try:
+        authorization_url = ProviderSignIn(db).start(
+            provider, client_verifier_hash=payload.code_challenge
+        )
+    except ProviderUnavailable as error:
+        raise HTTPException(503, detail="Provider sign-in unavailable") from error
+
+    response.headers["Cache-Control"] = "no-store"
+    return ProviderSignInResponse(authorization_url=authorization_url)
+
+
+def redirect_after_provider_callback(
+    db: Session,
+    provider: ProviderName,
+    state: str | None,
+    code: str | None,
+    error: str | None,
+) -> RedirectResponse:
+    try:
+        redirect_url = ProviderSignIn(db).finish_callback(provider, state, code, error)
+    except InvalidProviderState as failure:
+        raise HTTPException(400, detail="Invalid sign-in state") from failure
+    except ProviderUnavailable as failure:
+        raise HTTPException(503, detail="Provider sign-in unavailable") from failure
+    except ProviderSignInRejected as failure:
+        raise HTTPException(401, detail="Provider sign-in failed") from failure
+
+    return RedirectResponse(
+        redirect_url,
+        status_code=303,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@router.get("/google/callback")
+def finish_google_sign_in(
+    db: Database,
+    state: str | None = None,
+    code: str | None = None,
+    error: str | None = None,
+) -> RedirectResponse:
+    return redirect_after_provider_callback(db, "google", state, code, error)
+
+
+@router.post("/apple/callback")
+def finish_apple_sign_in(
+    db: Database,
+    state: Annotated[str | None, Form()] = None,
+    code: Annotated[str | None, Form()] = None,
+    error: Annotated[str | None, Form()] = None,
+) -> RedirectResponse:
+    return redirect_after_provider_callback(db, "apple", state, code, error)
+
+
+@router.post("/exchange")
+def exchange_provider_handoff(
+    payload: ProviderHandoffPayload, db: Database, response: Response
+) -> SessionTokenResponse:
+    token = ProviderSignIn(db).exchange_session_code(
+        payload.code, client_verifier=payload.code_verifier
+    )
+    if token is None:
+        raise invalid_credentials()
+
+    response.headers["Cache-Control"] = "no-store"
+    return SessionTokenResponse(access_token=token)

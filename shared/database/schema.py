@@ -62,6 +62,35 @@ class SignInWindow(Base):
     resets_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class ProviderIdentity(Base):
+    __tablename__ = "provider_identities"
+
+    issuer: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+
+
+class PendingProviderSignIn(Base):
+    __tablename__ = "pending_provider_sign_ins"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(Text)
+    nonce: Mapped[str] = mapped_column(Text)
+    provider_verifier: Mapped[str | None] = mapped_column(Text)
+    client_verifier_hash: Mapped[str] = mapped_column(String(43))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ProviderHandoff(Base):
+    __tablename__ = "provider_handoffs"
+
+    code_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    issuer: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str] = mapped_column(String(255))
+    client_verifier_hash: Mapped[str] = mapped_column(String(43))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 quest_syncs_seq = Sequence("quest_syncs_seq", metadata=Base.metadata)
 
 

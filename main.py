@@ -6,12 +6,12 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from auth.router import router as auth_router
+from auth.utils.dependencies import get_signed_in_user_id
 from quest_sync.router import router as quest_sync_router
-from routes.auth_route import router as auth_router
-from routes.default_route import router as default_router
-from shared.auth.dependencies import get_signed_in_user_id
 from shared.database.schema import PasswordCredential, User
 from shared.database.session import get_session
+from shared.router import router as default_router
 
 app = FastAPI(title="Questeria API")
 app.include_router(default_router)

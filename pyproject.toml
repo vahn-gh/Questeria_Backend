@@ -5,8 +5,10 @@ requires-python = ">=3.13"
 dependencies = [
     "alembic==1.20.1",
     "fastapi[standard]==0.143.3",
+    "httpx==0.28.1",
     "psycopg[binary]==3.2.10",
     "pwdlib[argon2]==0.3.1",
+    "pyjwt[crypto]==2.15.1",
     "sqlalchemy==2.1.9",
 ]
 [tool.fastapi]
