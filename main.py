@@ -1,16 +1,41 @@
-from fastapi import FastAPI
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Response
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from quest_sync.router import router as quest_sync_router
+from routes.auth_route import router as auth_router
+from routes.default_route import router as default_router
+from shared.auth.dependencies import get_signed_in_user_id
+from shared.database.schema import PasswordCredential, User
+from shared.database.session import get_session
 
 app = FastAPI(title="Questeria API")
+app.include_router(default_router)
+app.include_router(auth_router)
 app.include_router(quest_sync_router)
 
 
-@app.get("/")
-def read_root() -> dict[str, str]:
-    return {"message": "Questeria API"}
+class AccountProfile(BaseModel):
+    username: str | None
+    display_name: str | None
 
 
-@app.get("/health")
-def check_health() -> dict[str, str]:
-    return {"status": "ok"}
+# TODO: Move this route into a users router when more user endpoints are added.
+@app.get("/me")
+def read_account_profile(
+    db: Annotated[Session, Depends(get_session)],
+    response: Response,
+    user_id: Annotated[UUID, Depends(get_signed_in_user_id)],
+) -> AccountProfile:
+    username, display_name = db.execute(
+        select(PasswordCredential.username, User.display_name)
+        .select_from(User)
+        .outerjoin(PasswordCredential)
+        .where(User.id == user_id)
+    ).one()
+    response.headers["Cache-Control"] = "no-store"
+    return AccountProfile(username=username, display_name=display_name)
