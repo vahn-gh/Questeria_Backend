@@ -1,20 +1,27 @@
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
+from auth.utils.dependencies import get_signed_in_user_id
 from quest_sync.models import PostLocalUpdatesRequest, QuestsBatchResponse
 from quest_sync.utils.quest_reader import QuestReader, SyncTokenExpiredError
-from quest_sync.utils.quest_writer import PRE_AUTH_USER_ID, QuestWriter
+from quest_sync.utils.quest_writer import QuestWriter
 from quest_sync.utils.sync_tokens import decode_sync_token
 from shared.database.session import get_session
 
 router = APIRouter()
 
+SignedInUserId = Annotated[UUID, Depends(get_signed_in_user_id)]
+# Quest transactions need a fresh session after the auth session lookup.
+QuestSyncSession = Annotated[Session, Depends(get_session, scope="function")]
+
 
 @router.get("/sync/quests")
 def get_quest_batch(
-    session: Annotated[Session, Depends(get_session)],
+    user_id: SignedInUserId,
+    session: QuestSyncSession,
     sync_token: str | None = None,
 ) -> QuestsBatchResponse:
     try:
@@ -23,7 +30,7 @@ def get_quest_batch(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
 
     try:
-        return QuestReader(session).fetch_quest_batch(PRE_AUTH_USER_ID, sync_number)
+        return QuestReader(session).fetch_quest_batch(user_id, sync_number)
     except SyncTokenExpiredError as error:
         raise HTTPException(
             status.HTTP_410_GONE, detail="Sync token expired"
@@ -37,8 +44,9 @@ def get_quest_batch(
 )
 def post_local_updates(
     request: PostLocalUpdatesRequest,
-    session: Annotated[Session, Depends(get_session)],
+    user_id: SignedInUserId,
+    session: QuestSyncSession,
 ) -> None:
     updates = list(request.iterate_valid_updates())
 
-    QuestWriter(session).save_local_updates(updates)
+    QuestWriter(session).save_local_updates(user_id, updates)

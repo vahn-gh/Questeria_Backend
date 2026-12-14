@@ -101,8 +101,8 @@ class Quest(Base):
         Index("ix_quests_user_id_sync_number", "user_id", "sync_number"),
     )
 
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
     id: Mapped[UUID] = mapped_column(primary_key=True)
-    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
     label: Mapped[str] = mapped_column(String(32))
     description: Mapped[str | None] = mapped_column(Text)
     percentage: Mapped[int] = mapped_column(SmallInteger)

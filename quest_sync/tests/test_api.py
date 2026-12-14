@@ -5,15 +5,16 @@ from queue import Queue
 from time import monotonic, sleep
 from unittest import SkipTest, TestCase
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import Update, create_engine, delete, text, update
 from sqlalchemy.orm import Session
 
+from auth.utils.sessions import issue_session
 from main import app
 from quest_sync.models import UpsertLocalUpdate
-from quest_sync.utils.quest_writer import PRE_AUTH_USER_ID, QuestWriter
+from quest_sync.utils.quest_writer import QuestWriter
 from quest_sync.utils.sync_tokens import decode_sync_token
 from shared.database.schema import Quest, User
 from shared.database.session import get_session
@@ -41,10 +42,10 @@ def delete_quest(quest_id: str) -> dict:
     return {"type": "Delete", "id": quest_id}
 
 
-def expiry_threshold_update(sync_number: int) -> Update:
+def expiry_threshold_update(user_id: UUID, sync_number: int) -> Update:
     return (
         update(User)
-        .where(User.id == PRE_AUTH_USER_ID)
+        .where(User.id == user_id)
         .values(min_valid_quest_sync_number=sync_number)
     )
 
@@ -60,8 +61,7 @@ class QuestSyncApiTests(TestCase):
         cls.addClassCleanup(cls.engine.dispose)
 
     def setUp(self):
-        self.reset_quest_sync()
-        self.addCleanup(self.reset_quest_sync)
+        self.user_id, token = self.create_signed_in_user()
 
         def get_test_session() -> Iterator[Session]:
             with Session(self.engine) as session:
@@ -70,25 +70,87 @@ class QuestSyncApiTests(TestCase):
         self.enterContext(
             patch.dict(app.dependency_overrides, {get_session: get_test_session})
         )
-        self.client = self.enterContext(TestClient(app))
+        self.client = self.enterContext(
+            TestClient(app, headers={"Authorization": f"Bearer {token}"})
+        )
 
-    def reset_quest_sync(self):
+    def create_signed_in_user(self) -> tuple[UUID, str]:
+        user_id = uuid4()
+        with Session(self.engine) as session:
+            session.add(User(id=user_id))
+            session.flush()
+            token = issue_session(session, user_id)
+        self.addCleanup(self.delete_test_user, user_id)
+        return user_id, token
+
+    def delete_test_user(self, user_id: UUID):
         with self.engine.begin() as connection:
-            connection.execute(delete(Quest).where(Quest.user_id == PRE_AUTH_USER_ID))
-            connection.execute(expiry_threshold_update(0))
+            connection.execute(delete(Quest).where(Quest.user_id == user_id))
+            connection.execute(delete(User).where(User.id == user_id))
 
-    def post_updates(self, *updates: dict):
-        response = self.client.post(SYNC_PATH, json={"updates": list(updates)})
+    def post_updates(self, *updates: dict, headers: dict[str, str] | None = None):
+        response = self.client.post(
+            SYNC_PATH, json={"updates": list(updates)}, headers=headers
+        )
 
         self.assertEqual(response.status_code, 204, response.text)
         self.assertEqual(response.content, b"")
 
-    def fetch_batch(self, sync_token: str | None = None) -> dict:
+    def fetch_batch(
+        self, sync_token: str | None = None, *, headers: dict[str, str] | None = None
+    ) -> dict:
         params = {} if sync_token is None else {"sync_token": sync_token}
-        response = self.client.get(SYNC_PATH, params=params)
+        response = self.client.get(SYNC_PATH, params=params, headers=headers)
 
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
+
+    # Neither sync endpoint accepts a missing or invalid session token.
+    def testQuestSyncRequiresAValidSession(self):
+        del self.client.headers["Authorization"]
+        for headers in ({}, {"Authorization": "Bearer invalid"}):
+            with self.subTest(headers=headers):
+                read = self.client.get(SYNC_PATH, headers=headers)
+                write = self.client.post(
+                    SYNC_PATH, json={"updates": [upsert(new_quest())]}, headers=headers
+                )
+                for response in (read, write):
+                    self.assertEqual(response.status_code, 401, response.text)
+                    self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+
+    # Users can read, edit, and delete quests with the same ID independently.
+    def testUsersSyncTheSameQuestIdIndependently(self):
+        _, other_token = self.create_signed_in_user()
+        other_headers = {"Authorization": f"Bearer {other_token}"}
+        quest = new_quest("First user's quest")
+        quest_id = quest["id"]
+
+        self.post_updates(upsert(quest))
+        self.assertEqual(self.fetch_batch(headers=other_headers)["quests"], [])
+
+        # An unknown quest ID for the second user cannot delete the first user's quest.
+        self.post_updates(delete_quest(quest_id), headers=other_headers)
+        self.assertEqual(self.fetch_batch()["quests"][0]["label"], quest["label"])
+
+        other_quest = quest | {
+            "label": "Second user's quest",
+            "user_id": str(self.user_id),
+        }
+        self.post_updates(upsert(other_quest), headers=other_headers)
+        self.post_updates(upsert(quest | {"label": "First user's edit"}))
+        self.assertEqual(
+            self.fetch_batch(headers=other_headers)["quests"][0]["label"],
+            other_quest["label"],
+        )
+
+        self.post_updates(delete_quest(quest_id), headers=other_headers)
+        other_batch = self.fetch_batch(headers=other_headers)
+        self.assertEqual(other_batch["quests"], [])
+        self.assertEqual(other_batch["deleted_ids"], [quest_id])
+
+        first_batch = self.fetch_batch()
+        self.assertEqual(first_batch["quests"][0]["label"], "First user's edit")
+        self.assertEqual(first_batch["deleted_ids"], [])
 
     # POST returns 204 and GET returns the saved quest.
     def test_post_returns_204_and_get_returns_the_saved_quest(self):
@@ -251,7 +313,9 @@ class QuestSyncApiTests(TestCase):
         self.post_updates(upsert(new_quest()))
         token = self.fetch_batch()["next_sync_token"]
         with self.engine.begin() as connection:
-            connection.execute(expiry_threshold_update(decode_sync_token(token) + 1))
+            connection.execute(
+                expiry_threshold_update(self.user_id, decode_sync_token(token) + 1)
+            )
 
         response = self.client.get(SYNC_PATH, params={"sync_token": token})
 
@@ -266,7 +330,7 @@ class QuestSyncApiTests(TestCase):
         with self.engine.begin() as connection:
             connection.execute(
                 expiry_threshold_update(
-                    decode_sync_token(before["next_sync_token"]) + 1
+                    self.user_id, decode_sync_token(before["next_sync_token"]) + 1
                 )
             )
 
@@ -282,12 +346,12 @@ class QuestSyncApiTests(TestCase):
             with self.engine.begin() as connection, Session(bind=connection) as session:
                 connection.execute(text("SET LOCAL statement_timeout = '10s'"))
                 second_pid.put(connection.scalar(text("SELECT pg_backend_pid()")))
-                QuestWriter(session).save_local_updates([second])
+                QuestWriter(session).save_local_updates(self.user_id, [second])
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             # Keep the first write and its lock uncommitted after QuestWriter returns.
             with self.engine.begin() as connection, Session(bind=connection) as session:
-                QuestWriter(session).save_local_updates([first])
+                QuestWriter(session).save_local_updates(self.user_id, [first])
                 first_pid = connection.scalar(text("SELECT pg_backend_pid()"))
                 pending = executor.submit(save_second_quest)
                 pid = second_pid.get(timeout=5)

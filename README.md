@@ -37,7 +37,7 @@ Run the unit tests:
 uv run python -m unittest quest_sync.tests.test_models quest_sync.tests.test_sync_tokens
 ```
 
-Run the quest sync integration tests against a **disposable** PostgreSQL database. They clear the seeded user's quests between tests. Never point `TEST_DATABASE_URL` at your dev or production database.
+Run the quest sync integration tests against a **disposable** PostgreSQL database. They create test accounts and clean up their quests after each test. Never point `TEST_DATABASE_URL` at your dev or production database.
 
 ```sh
 docker compose up -d
