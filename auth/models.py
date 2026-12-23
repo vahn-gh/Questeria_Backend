@@ -28,8 +28,16 @@ class RegistrationPayload(CredentialsPayload):
     ) = None
 
 
-class SessionTokenResponse(BaseModel):
+class RefreshPayload(BaseModel):
+    refresh_token: SecretStr
+
+
+class AccessTokenResponse(BaseModel):
     access_token: str
+
+
+class SessionTokenResponse(AccessTokenResponse):
+    refresh_token: str
     token_type: Literal["bearer"] = "bearer"
 
 

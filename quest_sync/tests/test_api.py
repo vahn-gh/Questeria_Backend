@@ -79,7 +79,7 @@ class QuestSyncApiTests(TestCase):
         with Session(self.engine) as session:
             session.add(User(id=user_id))
             session.flush()
-            token = issue_session(session, user_id)
+            token = issue_session(session, user_id).access_token
         self.addCleanup(self.delete_test_user, user_id)
         return user_id, token
 

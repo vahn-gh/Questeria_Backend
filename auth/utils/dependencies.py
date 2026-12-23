@@ -28,9 +28,12 @@ def invalid_credentials() -> HTTPException:
 def get_auth_session(db: Database, bearer: Bearer) -> AuthSession:
     if bearer is None:
         raise invalid_credentials()
+
     session = db.get(AuthSession, hash_token(bearer.credentials))
-    if session is None or session.expires_at <= datetime.now(UTC):
+
+    if session is None or session.access_expires_at <= datetime.now(UTC):
         raise invalid_credentials()
+
     return session
 
 
