@@ -85,12 +85,19 @@ class AuthTests(AuthApiTests):
                 delete(SignInWindow).where(SignInWindow.client_host == self.client_host)
             )
 
-    def register(self) -> str:
+    def register_session(self) -> dict[str, str]:
         response = self.client.post("/auth/register", json=self.registration)
         self.assertEqual(response.status_code, 201, response.text)
         self.assertEqual(response.json()["token_type"], "bearer")
         self.assertEqual(response.headers["Cache-Control"], "no-store")
-        return response.json()["access_token"]
+
+        return response.json()
+
+    def register(self) -> str:
+        return self.register_session()["access_token"]
+
+    def refresh(self, token: str):
+        return self.client.post("/auth/refresh", json={"refresh_token": token})
 
     def sign_out(self, token: str):
         return self.client.post(
@@ -99,7 +106,9 @@ class AuthTests(AuthApiTests):
 
     # Registration stores a password hash and an expiring session, not the token.
     def testRegistrationStoresHashes(self):
-        token = self.register()
+        before = datetime.now(UTC)
+        tokens = self.register_session()
+        token = tokens["access_token"]
 
         with Session(self.engine) as db:
             credential = db.scalar(
@@ -111,18 +120,35 @@ class AuthTests(AuthApiTests):
             session = db.get(AuthSession, sha256(token.encode()).hexdigest())
             self.assertIsNone(db.get(AuthSession, token))
             self.assertEqual(session.user_id, credential.user_id)
-            self.assertGreater(session.expires_at, datetime.now(UTC))
+            self.assertEqual(
+                session.refresh_token_hash,
+                sha256(tokens["refresh_token"].encode()).hexdigest(),
+            )
+            after = datetime.now(UTC)
+            self.assertTrue(
+                before <= session.access_expires_at - timedelta(minutes=15) <= after
+            )
+            self.assertTrue(
+                before <= session.refresh_expires_at - timedelta(days=30) <= after
+            )
 
-    # The profile returns the sign-in username and trimmed display name.
+    # The profile returns the account ID, username, and trimmed display name.
     def testProfileReturnsUsernameAndDisplayName(self):
         token = self.register()
 
         response = self.client.get("/me", headers={"Authorization": f"Bearer {token}"})
 
         self.assertEqual(response.status_code, 200, response.text)
+        with Session(self.engine) as db:
+            session = db.get(AuthSession, sha256(token.encode()).hexdigest())
+            account_id = str(session.user_id)
         self.assertEqual(
             response.json(),
-            {"username": self.username, "display_name": self.display_name},
+            {
+                "account_id": account_id,
+                "username": self.username,
+                "display_name": self.display_name,
+            },
         )
 
     # The account profile requires a valid session.
@@ -138,9 +164,8 @@ class AuthTests(AuthApiTests):
         profile = self.client.get("/me", headers={"Authorization": f"Bearer {token}"})
 
         self.assertEqual(profile.status_code, 200, profile.text)
-        self.assertEqual(
-            profile.json(), {"username": self.username, "display_name": None}
-        )
+        self.assertEqual(profile.json()["username"], self.username)
+        self.assertIsNone(profile.json()["display_name"])
 
     # Registration validates the display name when one is supplied.
     def testRegistrationRejectsInvalidDisplayNames(self):
@@ -187,6 +212,14 @@ class AuthTests(AuthApiTests):
         self.assertEqual(response.status_code, 200, response.text)
         token = response.json()["access_token"]
         self.assertNotEqual(token, registered_token)
+        profiles = [
+            self.client.get("/me", headers={"Authorization": f"Bearer {session_token}"})
+            for session_token in (registered_token, token)
+        ]
+        self.assertEqual([profile.status_code for profile in profiles], [200, 200])
+        self.assertEqual(
+            profiles[0].json()["account_id"], profiles[1].json()["account_id"]
+        )
         with Session(self.engine) as db:
             expected = db.get(
                 AuthSession, sha256(registered_token.encode()).hexdigest()
@@ -238,17 +271,62 @@ class AuthTests(AuthApiTests):
         with self.engine.begin() as connection:
             connection.execute(
                 update(AuthSession)
-                .where(AuthSession.token_hash == sha256(token.encode()).hexdigest())
-                .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+                .where(
+                    AuthSession.access_token_hash == sha256(token.encode()).hexdigest()
+                )
+                .values(access_expires_at=datetime.now(UTC) - timedelta(seconds=1))
             )
 
         self.assertEqual(self.client.post("/auth/sign-out").status_code, 401)
         self.assertEqual(self.sign_out("unknown-token").status_code, 401)
         self.assertEqual(self.sign_out(token).status_code, 401)
 
-    # Signing out revokes only the session used to make the request.
+    # The stable refresh token can recover a lost response without extending its life.
+    def testRenewalReplacesOnlyTheAccessToken(self):
+        tokens = self.register_session()
+        access = tokens["access_token"]
+        refresh = tokens["refresh_token"]
+        with Session(self.engine) as db:
+            session = db.get(AuthSession, sha256(access.encode()).hexdigest())
+            account_id = str(session.user_id)
+            expires = session.refresh_expires_at
+            session.access_expires_at = datetime.now(UTC)
+            db.commit()
+
+        self.assertEqual(self.sign_out(access).status_code, 401)
+        renewed = self.refresh(refresh)
+        self.assertEqual(renewed.status_code, 200, renewed.text)
+        self.assertEqual(renewed.headers["Cache-Control"], "no-store")
+        self.assertEqual(set(renewed.json()), {"access_token"})
+        first = renewed.json()["access_token"]
+        self.assertNotEqual(first, access)
+        second = self.refresh(refresh).json()["access_token"]
+        self.assertEqual(self.sign_out(first).status_code, 401)
+        profile = self.client.get("/me", headers={"Authorization": f"Bearer {second}"})
+        self.assertEqual(profile.json()["account_id"], account_id)
+        with Session(self.engine) as db:
+            session = db.get(AuthSession, sha256(second.encode()).hexdigest())
+            self.assertEqual(session.refresh_expires_at, expires)
+
+    # Neither the wrong token type nor an expired refresh token is accepted.
+    def testRefreshRequiresAValidRefreshToken(self):
+        tokens = self.register_session()
+        access = tokens["access_token"]
+        refresh = tokens["refresh_token"]
+        self.assertEqual(self.sign_out(refresh).status_code, 401)
+        self.assertEqual(self.refresh(access).status_code, 401)
+        self.assertEqual(self.refresh("unknown").status_code, 401)
+        with Session(self.engine) as db:
+            session = db.get(AuthSession, sha256(access.encode()).hexdigest())
+            session.refresh_expires_at = datetime.now(UTC)
+            db.commit()
+
+        self.assertEqual(self.refresh(refresh).status_code, 401)
+
+    # Signing out revokes both tokens for only the session used to make the request.
     def testSignOutLeavesOtherSessionsActive(self):
-        first = self.register()
+        tokens = self.register_session()
+        first = tokens["access_token"]
         response = self.client.post("/auth/sign-in", json=self.credentials)
         self.assertEqual(response.status_code, 200, response.text)
         second = response.json()["access_token"]
@@ -258,7 +336,12 @@ class AuthTests(AuthApiTests):
         self.assertEqual(signed_out.status_code, 204)
         self.assertEqual(signed_out.content, b"")
         self.assertEqual(self.sign_out(first).status_code, 401)
-        self.assertEqual(self.sign_out(second).status_code, 204)
+        self.assertEqual(self.refresh(tokens["refresh_token"]).status_code, 401)
+        profile = self.client.get("/me", headers={"Authorization": f"Bearer {second}"})
+        self.assertEqual(profile.status_code, 200)
+        renewed = self.refresh(response.json()["refresh_token"])
+        self.assertEqual(renewed.status_code, 200)
+        self.assertEqual(self.sign_out(renewed.json()["access_token"]).status_code, 204)
 
 
 class ProviderAuthTests(AuthApiTests):
@@ -438,12 +521,21 @@ class ProviderAuthTests(AuthApiTests):
 
         first = self.exchange(code)
         self.assertEqual(first.status_code, 200, first.text)
+        self.assertTrue(first.json()["refresh_token"])
         token = first.json()["access_token"]
         second = self.sign_in_with_provider("google", iss="accounts.google.com")
         self.assertNotEqual(token, second)
         self.assertEqual(self.session_user_id(token), self.session_user_id(second))
         profile = self.client.get("/me", headers={"Authorization": f"Bearer {token}"})
-        self.assertEqual(profile.json(), {"username": None, "display_name": None})
+        self.assertEqual(profile.status_code, 200, profile.text)
+        self.assertEqual(
+            profile.json(),
+            {
+                "account_id": str(self.session_user_id(token)),
+                "username": None,
+                "display_name": None,
+            },
+        )
         self.assertEqual(
             self.client.get(
                 "/me", headers={"Authorization": f"Bearer {id_token}"}

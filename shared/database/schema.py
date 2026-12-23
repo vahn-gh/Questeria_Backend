@@ -49,9 +49,11 @@ class PasswordCredential(Base):
 class AuthSession(Base):
     __tablename__ = "auth_sessions"
 
-    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    access_token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    refresh_token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    access_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    refresh_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class SignInWindow(Base):

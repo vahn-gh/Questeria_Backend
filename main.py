@@ -20,6 +20,7 @@ app.include_router(quest_sync_router)
 
 
 class AccountProfile(BaseModel):
+    account_id: UUID
     username: str | None
     display_name: str | None
 
@@ -38,4 +39,6 @@ def read_account_profile(
         .where(User.id == user_id)
     ).one()
     response.headers["Cache-Control"] = "no-store"
-    return AccountProfile(username=username, display_name=display_name)
+    return AccountProfile(
+        account_id=user_id, username=username, display_name=display_name
+    )

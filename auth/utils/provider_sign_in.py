@@ -3,6 +3,7 @@ from secrets import token_urlsafe
 
 from sqlalchemy.orm import Session
 
+from auth.models import SessionTokenResponse
 from auth.utils.provider_errors import InvalidProviderState, ProviderSignInRejected
 from auth.utils.provider_id_tokens import ID_TOKEN_VERIFIERS, VerifiedProviderIdentity
 from auth.utils.provider_settings import ProviderName, ProviderSettings
@@ -85,7 +86,9 @@ class ProviderSignIn:
 
         return identity, pending.client_verifier_hash
 
-    def exchange_session_code(self, code: str, client_verifier: str) -> str | None:
+    def exchange_session_code(
+        self, code: str, client_verifier: str
+    ) -> SessionTokenResponse | None:
         identity = self.repository.consume_session_exchange_code(
             code_hash=hash_token(code),
             client_verifier_hash=make_code_challenge(client_verifier),
