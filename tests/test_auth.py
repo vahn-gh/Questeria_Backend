@@ -58,6 +58,11 @@ class AuthApiTests(TestCase):
             TestClient(app, client=(self.client_host, 50000))
         )
 
+    def assert_bearer_error(self, response: httpx.Response, slug: str):
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"slug": slug})
+        self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
+
 
 class AuthTests(AuthApiTests):
     def setUp(self):
@@ -153,7 +158,7 @@ class AuthTests(AuthApiTests):
 
     # The account profile requires a valid session.
     def testProfileRequiresASession(self):
-        self.assertEqual(self.client.get("/me").status_code, 401)
+        self.assert_bearer_error(self.client.get("/me"), "invalid_access_token")
 
     # Registration works without a display name and the profile returns null.
     def testRegistrationAllowsNoDisplayName(self):
@@ -180,6 +185,7 @@ class AuthTests(AuthApiTests):
                     "/auth/register", json=self.credentials | fields
                 )
                 self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(response.json(), {"slug": "validation_failed"})
 
     # Registration rejects seven characters and accepts eight.
     def testRegistrationRequiresEightCharacters(self):
@@ -189,6 +195,11 @@ class AuthTests(AuthApiTests):
                     "/auth/register", json=self.registration | {"password": password}
                 )
                 self.assertEqual(response.status_code, status_code, response.text)
+
+                if status_code == 422:
+                    self.assertEqual(
+                        response.json(), {"slug": "invalid_registration_password"}
+                    )
 
     # A different capitalization cannot register the same username again.
     def testDuplicateUsernamesIgnoreCase(self):
@@ -200,6 +211,7 @@ class AuthTests(AuthApiTests):
         )
 
         self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {"slug": "username_taken"})
 
     # The same account can sign in using a different capitalization.
     def testSignInIgnoresUsernameCase(self):
@@ -234,14 +246,11 @@ class AuthTests(AuthApiTests):
             "/auth/sign-in", json=self.credentials | {"username": str(uuid4())}
         )
         wrong = self.client.post(
-            "/auth/sign-in", json=self.credentials | {"password": "wrong"}
+            "/auth/sign-in", json=self.credentials | {"password": "wrong password"}
         )
 
-        self.assertEqual(unknown.status_code, 401)
-        self.assertEqual(wrong.status_code, 401)
-        self.assertEqual(unknown.json(), wrong.json())
-        self.assertEqual(unknown.headers["WWW-Authenticate"], "Bearer")
-        self.assertEqual(wrong.headers["WWW-Authenticate"], "Bearer")
+        self.assert_bearer_error(unknown, "invalid_credentials")
+        self.assert_bearer_error(wrong, "invalid_credentials")
 
     # A client that runs out of attempts can try again after the window expires.
     def testSignInLimitResets(self):
@@ -250,11 +259,11 @@ class AuthTests(AuthApiTests):
             response = self.client.post(
                 "/auth/sign-in", json=self.credentials | {"password": "wrong"}
             )
-            self.assertEqual(response.status_code, 401)
+            self.assert_bearer_error(response, "invalid_credentials")
 
-        self.assertEqual(
-            self.client.post("/auth/sign-in", json=self.credentials).status_code, 429
-        )
+        limited = self.client.post("/auth/sign-in", json=self.credentials)
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.json(), {"slug": "too_many_sign_in_attempts"})
         with self.engine.begin() as connection:
             connection.execute(
                 update(SignInWindow)
@@ -277,9 +286,11 @@ class AuthTests(AuthApiTests):
                 .values(access_expires_at=datetime.now(UTC) - timedelta(seconds=1))
             )
 
-        self.assertEqual(self.client.post("/auth/sign-out").status_code, 401)
-        self.assertEqual(self.sign_out("unknown-token").status_code, 401)
-        self.assertEqual(self.sign_out(token).status_code, 401)
+        self.assert_bearer_error(
+            self.client.post("/auth/sign-out"), "invalid_access_token"
+        )
+        self.assert_bearer_error(self.sign_out("unknown-token"), "invalid_access_token")
+        self.assert_bearer_error(self.sign_out(token), "invalid_access_token")
 
     # The stable refresh token can recover a lost response without extending its life.
     def testRenewalReplacesOnlyTheAccessToken(self):
@@ -313,15 +324,15 @@ class AuthTests(AuthApiTests):
         tokens = self.register_session()
         access = tokens["access_token"]
         refresh = tokens["refresh_token"]
-        self.assertEqual(self.sign_out(refresh).status_code, 401)
-        self.assertEqual(self.refresh(access).status_code, 401)
-        self.assertEqual(self.refresh("unknown").status_code, 401)
+        self.assert_bearer_error(self.sign_out(refresh), "invalid_access_token")
+        self.assert_bearer_error(self.refresh(access), "session_expired")
+        self.assert_bearer_error(self.refresh("unknown"), "session_expired")
         with Session(self.engine) as db:
             session = db.get(AuthSession, sha256(access.encode()).hexdigest())
             session.refresh_expires_at = datetime.now(UTC)
             db.commit()
 
-        self.assertEqual(self.refresh(refresh).status_code, 401)
+        self.assert_bearer_error(self.refresh(refresh), "session_expired")
 
     # Signing out revokes both tokens for only the session used to make the request.
     def testSignOutLeavesOtherSessionsActive(self):
@@ -583,6 +594,16 @@ class ProviderAuthTests(AuthApiTests):
             self.session_user_id(self.sign_in_with_provider("apple")),
         )
 
+    # Provider outages are not rejected credentials.
+    def testProviderOutageReturnsUnavailable(self):
+        _, params = self.start_provider()
+        self.post_token.return_value = httpx.Response(503)
+
+        response = self.callback("google", params["state"])
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"slug": "provider_sign_in_unavailable"})
+
     # Invalid signature, issuer, audience, expiry, or nonce never creates a handoff.
     def testInvalidProviderTokensAreRejected(self):
         for overrides in (
@@ -598,10 +619,12 @@ class ProviderAuthTests(AuthApiTests):
                 self.fake_provider_token("google", **claims)
                 response = self.callback("google", params["state"])
                 self.assertEqual(response.status_code, 401, response.text)
+                self.assertEqual(response.json(), {"slug": "provider_sign_in_failed"})
                 self.assertNotIn("Location", response.headers)
-                self.assertEqual(
-                    self.callback("google", params["state"]).status_code, 400
-                )
+
+                replay = self.callback("google", params["state"])
+                self.assertEqual(replay.status_code, 400)
+                self.assertEqual(replay.json(), {"slug": "invalid_sign_in_state"})
 
     # State is tied to one provider and expires before it can be used again.
     def testStateIsProviderBoundAndExpires(self):
@@ -623,7 +646,9 @@ class ProviderAuthTests(AuthApiTests):
         code = self.read_handoff(self.callback("google", params["state"]))
 
         self.assertEqual(self.callback("google", params["state"]).status_code, 400)
-        self.assertEqual(self.exchange(code, token_urlsafe(32)).status_code, 401)
+        self.assert_bearer_error(
+            self.exchange(code, token_urlsafe(32)), "provider_sign_in_failed"
+        )
         self.assertEqual(self.exchange(code).status_code, 200)
         self.assertEqual(self.exchange(code).status_code, 401)
 

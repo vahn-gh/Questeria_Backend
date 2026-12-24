@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 
 from auth.utils.dependencies import get_signed_in_user_id
@@ -10,6 +10,7 @@ from quest_sync.utils.quest_reader import QuestReader, SyncTokenExpiredError
 from quest_sync.utils.quest_writer import QuestWriter
 from quest_sync.utils.sync_tokens import decode_sync_token
 from shared.database.session import get_session
+from shared.errors import ApiError, ErrorSlug
 
 router = APIRouter()
 
@@ -27,14 +28,14 @@ def get_quest_batch(
     try:
         sync_number = None if sync_token is None else decode_sync_token(sync_token)
     except ValueError as error:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
+        raise ApiError(
+            status.HTTP_400_BAD_REQUEST, ErrorSlug.INVALID_SYNC_TOKEN
+        ) from error
 
     try:
         return QuestReader(session).fetch_quest_batch(user_id, sync_number)
     except SyncTokenExpiredError as error:
-        raise HTTPException(
-            status.HTTP_410_GONE, detail="Sync token expired"
-        ) from error
+        raise ApiError(status.HTTP_410_GONE, ErrorSlug.SYNC_TOKEN_EXPIRED) from error
 
 
 @router.post(

@@ -2,14 +2,14 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from auth.utils.sessions import hash_token
 from shared.database.schema import AuthSession
 from shared.database.session import get_session
-from shared.errors import ErrorMessage
+from shared.errors import ApiError, ErrorSlug
 
 Database = Annotated[Session, Depends(get_session)]
 Bearer = Annotated[
@@ -17,22 +17,18 @@ Bearer = Annotated[
 ]
 
 
-def invalid_credentials() -> HTTPException:
-    return HTTPException(
-        status_code=401,
-        detail=ErrorMessage.INVALID_CREDENTIALS,
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+def unauthorized(slug: ErrorSlug) -> ApiError:
+    return ApiError(401, slug, headers={"WWW-Authenticate": "Bearer"})
 
 
 def get_auth_session(db: Database, bearer: Bearer) -> AuthSession:
     if bearer is None:
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.INVALID_ACCESS_TOKEN)
 
     session = db.get(AuthSession, hash_token(bearer.credentials))
 
     if session is None or session.access_expires_at <= datetime.now(UTC):
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.INVALID_ACCESS_TOKEN)
 
     return session
 
