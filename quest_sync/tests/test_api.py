@@ -116,6 +116,7 @@ class QuestSyncApiTests(TestCase):
                 )
                 for response in (read, write):
                     self.assertEqual(response.status_code, 401, response.text)
+                    self.assertEqual(response.json(), {"slug": "invalid_access_token"})
                     self.assertEqual(response.headers["WWW-Authenticate"], "Bearer")
 
     # Users can read, edit, and delete quests with the same ID independently.
@@ -200,6 +201,7 @@ class QuestSyncApiTests(TestCase):
                 )
 
                 self.assertEqual(response.status_code, 422, response.text)
+                self.assertEqual(response.json(), {"slug": "validation_failed"})
                 self.assertEqual(self.fetch_batch(), before)
 
     # Repeated updates return only the latest quest state.
@@ -307,6 +309,7 @@ class QuestSyncApiTests(TestCase):
         response = self.client.get(SYNC_PATH, params={"sync_token": "%%%"})
 
         self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(response.json(), {"slug": "invalid_sync_token"})
 
     # A token below the expiry threshold returns 410.
     def test_token_below_expiry_threshold_returns_410(self):
@@ -320,6 +323,7 @@ class QuestSyncApiTests(TestCase):
         response = self.client.get(SYNC_PATH, params={"sync_token": token})
 
         self.assertEqual(response.status_code, 410, response.text)
+        self.assertEqual(response.json(), {"slug": "sync_token_expired"})
 
     # A fetch without a token starts from the beginning despite the expiry threshold.
     def test_fetch_without_a_token_starts_from_the_beginning_despite_expiry_threshold(

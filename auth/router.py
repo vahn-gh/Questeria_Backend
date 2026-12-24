@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, Request, Response
 from fastapi.responses import RedirectResponse
 from pwdlib import PasswordHash
 from sqlalchemy import case, delete, select
@@ -24,7 +24,7 @@ from auth.models import (
     RegistrationPayload,
     SessionTokenResponse,
 )
-from auth.utils.dependencies import SignedInSession, invalid_credentials
+from auth.utils.dependencies import SignedInSession, unauthorized
 from auth.utils.provider_errors import (
     InvalidProviderState,
     ProviderSignInRejected,
@@ -35,6 +35,7 @@ from auth.utils.provider_sign_in import ProviderSignIn
 from auth.utils.sessions import issue_session, renew_access
 from shared.database.schema import AuthSession, PasswordCredential, SignInWindow, User
 from shared.database.session import get_session
+from shared.errors import ApiError, ErrorSlug
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 password_hasher = PasswordHash.recommended()
@@ -64,8 +65,9 @@ def check_sign_in_limit(db: Session, client_host: str) -> None:
     )
     attempts = db.scalar(statement)
     db.commit()
+
     if attempts is None:
-        raise HTTPException(status_code=429, detail="Too many sign-in attempts")
+        raise ApiError(429, ErrorSlug.TOO_MANY_SIGN_IN_ATTEMPTS)
 
 
 @router.post("/register", status_code=201)
@@ -75,13 +77,7 @@ def register(
     password = registration.password.get_secret_value()
 
     if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"Password must be {MIN_PASSWORD_LENGTH}–{MAX_PASSWORD_LENGTH} "
-                "characters"
-            ),
-        )
+        raise ApiError(422, ErrorSlug.INVALID_REGISTRATION_PASSWORD)
 
     hashed_password = password_hasher.hash(password)
 
@@ -102,7 +98,7 @@ def register(
 
     if user_id is None:
         db.rollback()
-        raise HTTPException(status_code=409, detail="Username is already taken")
+        raise ApiError(409, ErrorSlug.USERNAME_TAKEN)
 
     response.headers["Cache-Control"] = "no-store"
 
@@ -123,7 +119,7 @@ def sign_in(
     password = credentials.password.get_secret_value()
 
     if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.INVALID_CREDENTIALS)
 
     credential = db.scalar(
         select(PasswordCredential).where(
@@ -134,10 +130,10 @@ def sign_in(
     if credential is None:
         # Do the same password verification work for an unknown username.
         password_hasher.verify(password, dummy_hash)
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.INVALID_CREDENTIALS)
 
     if not password_hasher.verify(password, credential.password_hash):
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.INVALID_CREDENTIALS)
 
     response.headers["Cache-Control"] = "no-store"
 
@@ -151,7 +147,7 @@ def refresh(
     token = renew_access(db, payload.refresh_token.get_secret_value())
 
     if token is None:
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.SESSION_EXPIRED)
 
     response.headers["Cache-Control"] = "no-store"
 
@@ -181,7 +177,7 @@ def start_provider_sign_in(
             provider, client_verifier_hash=payload.code_challenge
         )
     except ProviderUnavailable as error:
-        raise HTTPException(503, detail="Provider sign-in unavailable") from error
+        raise ApiError(503, ErrorSlug.PROVIDER_SIGN_IN_UNAVAILABLE) from error
 
     response.headers["Cache-Control"] = "no-store"
     return ProviderSignInResponse(authorization_url=authorization_url)
@@ -197,11 +193,11 @@ def redirect_after_provider_callback(
     try:
         redirect_url = ProviderSignIn(db).finish_callback(provider, state, code, error)
     except InvalidProviderState as failure:
-        raise HTTPException(400, detail="Invalid sign-in state") from failure
+        raise ApiError(400, ErrorSlug.INVALID_SIGN_IN_STATE) from failure
     except ProviderUnavailable as failure:
-        raise HTTPException(503, detail="Provider sign-in unavailable") from failure
+        raise ApiError(503, ErrorSlug.PROVIDER_SIGN_IN_UNAVAILABLE) from failure
     except ProviderSignInRejected as failure:
-        raise HTTPException(401, detail="Provider sign-in failed") from failure
+        raise ApiError(401, ErrorSlug.PROVIDER_SIGN_IN_FAILED) from failure
 
     return RedirectResponse(
         redirect_url,
@@ -239,7 +235,7 @@ def exchange_provider_handoff(
     )
 
     if tokens is None:
-        raise invalid_credentials()
+        raise unauthorized(ErrorSlug.PROVIDER_SIGN_IN_FAILED)
 
     response.headers["Cache-Control"] = "no-store"
 
